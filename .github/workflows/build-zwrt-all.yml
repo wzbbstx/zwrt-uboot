@@ -31,6 +31,8 @@ on:
         default: true
         type: boolean
   push:
+    branches:
+      - main
     tags:
       - 'v*'
 
@@ -163,6 +165,8 @@ jobs:
             find "${TC_DIR}" -maxdepth 4 -type d | head -30 >&2
             exit 1
           fi
+          # GitHub runner 默认 UTC；设为北京时间，使 U-Boot 的 U_BOOT_DATE/TIME/TZ 显示本地时间（+0800）
+          echo "TZ=Asia/Shanghai" >> "$GITHUB_ENV"
           echo "CROSS_COMPILE=${tc_bin}/aarch64-openwrt-linux-musl-" >> "$GITHUB_ENV"
           echo "STAGING_DIR=$(dirname "${tc_bin}")" >> "$GITHUB_ENV"
           echo "STRIP=${tc_bin}/aarch64-openwrt-linux-musl-strip" >> "$GITHUB_ENV"
