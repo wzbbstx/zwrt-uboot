@@ -15,7 +15,7 @@ name: Build All ZWRT U-Boot (Production Only)
 # 跳过所有 *_probe 只读探针版（含 29 个单板探针 + 2 个通用探针 + t60g 探针）。
 # 已注册机型产出 .uimg + 单文件安装器；未注册机型仅产出 .uimg（缺少 soc/compat 防错板信息）。
 # 编译验证通过后自动发布 GitHub Release（显示在仓库首页右侧 Releases）：
-# Release 附件同时提供单机型文件与全机型一键下载包 zwrt-uboot-all-boards.zip。
+# Release 附件同时提供单机型文件与按日期命名的唯一全机型一键下载包 zwrt-uboot-all-YYYYMMDD.zip（北京时间）。
 
 on:
   workflow_dispatch:
@@ -26,11 +26,13 @@ on:
         default: ''
         type: string
       publish_release:
-        description: '是否发布到仓库 Releases（默认发布；含单机型文件与全机型打包 zip）'
+        description: '是否发布到仓库 Releases（默认发布；含单机型文件与按日期命名的全机型 zip）'
         required: false
         default: true
         type: boolean
   push:
+    branches:
+      - main
     tags:
       - 'v*'
 
@@ -266,18 +268,19 @@ jobs:
           set -euo pipefail
           python3 tools/zwrt_zte/test_zwrt_uboot_host.py dist/u-boot-zwrt-*.uimg
 
-      - name: Generate SHA256SUMS and all-board zip packages
+      - name: Generate SHA256SUMS and dated all-board zip
         shell: bash
         run: |
           set -euo pipefail
           cd dist
           sha256sum u-boot-zwrt-*.uimg zwrt-uboot-install-* > SHA256SUMS.txt
-          # 全机型一键下载包：所有 .uimg + 单文件安装器 + 校验和
-          zip -q -r zwrt-uboot-all-boards.zip u-boot-zwrt-*.uimg zwrt-uboot-install-* SHA256SUMS.txt
-          # 轻量包：仅全部机型的 .uimg 镜像
-          zip -q -r zwrt-uboot-all-uimg.zip u-boot-zwrt-*.uimg SHA256SUMS.txt
+          # 唯一的全机型一键下载包：所有 .uimg + 单文件安装器 + 校验和，按北京时间生成日期命名
+          build_date="$(TZ=Asia/Shanghai date +%Y%m%d)"
+          zip_name="zwrt-uboot-all-${build_date}.zip"
+          zip -q -r "${zip_name}" u-boot-zwrt-*.uimg zwrt-uboot-install-* SHA256SUMS.txt
+          echo "ZIP_NAME=${zip_name}" >> "$GITHUB_ENV"
           wc -l SHA256SUMS.txt
-          ls -lh zwrt-uboot-all-boards.zip zwrt-uboot-all-uimg.zip
+          ls -lh "${zip_name}"
 
       - name: Upload combined artifact
         uses: actions/upload-artifact@v4
@@ -306,9 +309,7 @@ jobs:
           cat > release-notes.md <<EOF
           全部 ${EXPECTED_COUNT} 款非探针机型云编译产物（run #${GITHUB_RUN_NUMBER}，提交 ${GITHUB_SHA::7}），不含只读探针版。
 
-          **一键下载（推荐）**
-          - \`zwrt-uboot-all-boards.zip\`：全部机型 .uimg + 单文件安装器 + SHA256SUMS.txt
-          - \`zwrt-uboot-all-uimg.zip\`：全部机型 .uimg 镜像 + SHA256SUMS.txt
+          **全机型一键下载**：\`${ZIP_NAME}\`（全部机型 .uimg + 单文件安装器 + SHA256SUMS.txt）
 
           **单独下载**：下方同时提供每个机型的 \`u-boot-zwrt-<slug>.uimg\` 与 \`zwrt-uboot-install-<slug>\`（未在 manifest 注册的机型仅提供 .uimg）。
 
@@ -324,3 +325,12 @@ jobs:
               --title "${title}" \
               --notes-file release-notes.md
           fi
+          # 清理历史 Release 中的旧全机型包（含此前分拆的 zip），确保每个 Release 只保留一个日期包
+          gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
+            --jq '.[] | .tag_name as $t | .assets[] | select(.name | startswith("zwrt-uboot-all-")) | [$t, .name] | @tsv' \
+          | while IFS=$'\t' read -r old_tag old_asset; do
+              if [[ -n "${old_tag}" && -n "${old_asset}" && "${old_asset}" != "${ZIP_NAME}" ]]; then
+                echo "Removing obsolete package ${old_asset} from ${old_tag}"
+                gh release delete-asset "${old_tag}" "${old_asset}" --yes || true
+              fi
+            done
