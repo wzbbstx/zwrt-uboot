@@ -39,7 +39,7 @@ permissions:
 
 concurrency:
   group: zwrt-uboot-prod-build-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   # OpenWrt 官方 ARM64 musl 交叉工具链（对应第五节推荐的 aarch64-openwrt-linux-musl-）
@@ -156,13 +156,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tc_bin="$(echo "${TC_DIR}"/staging_dir/toolchain-aarch64_*_musl/bin)"
-          if [[ ! -x "${tc_bin}/aarch64-openwrt-linux-musl-gcc" ]]; then
+          # 兼容 OpenWrt toolchain 压缩包布局（24.10 无 staging_dir 层，23.05 有）
+          tc_bin="$(find "${TC_DIR}" -path '*/bin/aarch64-openwrt-linux-musl-gcc' -printf '%h\n' | head -1)"
+          if [[ -z "${tc_bin}" || ! -x "${tc_bin}/aarch64-openwrt-linux-musl-gcc" ]]; then
             echo "::error::aarch64-openwrt-linux-musl-gcc not found under ${TC_DIR}"
+            find "${TC_DIR}" -maxdepth 4 -type d | head -30 >&2
             exit 1
           fi
           echo "CROSS_COMPILE=${tc_bin}/aarch64-openwrt-linux-musl-" >> "$GITHUB_ENV"
-          echo "STAGING_DIR=${TC_DIR}/staging_dir" >> "$GITHUB_ENV"
+          echo "STAGING_DIR=$(dirname "${tc_bin}")" >> "$GITHUB_ENV"
           echo "STRIP=${tc_bin}/aarch64-openwrt-linux-musl-strip" >> "$GITHUB_ENV"
           echo "${tc_bin}" >> "$GITHUB_PATH"
           "${tc_bin}/aarch64-openwrt-linux-musl-gcc" --version | head -1
