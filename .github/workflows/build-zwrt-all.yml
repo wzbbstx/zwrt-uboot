@@ -1,0 +1,302 @@
+name: Build All ZWRT U-Boot (Production Only)
+
+# 编译流程严格对应 README「五、从源码编译」：
+#   export CROSS_COMPILE=aarch64-openwrt-linux-musl-
+#   make O=out/build_<slug> zte_<slug>_defconfig
+#   make O=out/build_<slug> -j$(nproc) u-boot.bin
+#   <O>/tools/mkimage -A arm64 -O u-boot -T standalone -C none \
+#     -a 0x81000000 -e 0x81000000 -n "ZWRT-2026.10-<slug>" \
+#     -d <O>/u-boot.bin out/u-boot-zwrt-<slug>.uimg
+#   ./tools/zwrt_zte/build_installer.sh <uimg> <installer>
+#   python3 tools/zwrt_zte/test_zwrt_uboot_host.py out/u-boot-zwrt-*.uimg
+#
+# 目标范围：configs/zte_*_defconfig 中全部非 *_probe 目标（当前 30 款：
+# manifest 已注册的 29 款正式机型 + 未注册的 ruijie_t60g）；
+# 跳过所有 *_probe 只读探针版（含 29 个单板探针 + 2 个通用探针 + t60g 探针）。
+# 已注册机型产出 .uimg + 单文件安装器；未注册机型仅产出 .uimg（缺少 soc/compat 防错板信息）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      boards:
+        description: '可选：仅编译指定机型 slug（空格分隔，如 g7615av5 sg350h）；留空 = 全部非探针机型（当前 30 款）'
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: '是否将产物发布为 GitHub Release'
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-uboot-prod-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # OpenWrt 官方 ARM64 musl 交叉工具链（对应第五节推荐的 aarch64-openwrt-linux-musl-）
+  OPENWRT_RELEASE: '24.10.5'
+  OPENWRT_TOOLCHAIN_URL: 'https://downloads.openwrt.org/releases/24.10.5/targets/armsr/armv8/openwrt-toolchain-24.10.5-armsr-armv8_gcc-13.3.0_musl.Linux-x86_64.tar.zst'
+  TC_DIR: '/tmp/zwrt-tc'
+
+jobs:
+  prepare:
+    name: Resolve production board matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+      count: ${{ steps.gen.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve all production targets (exclude all *_probe)
+        id: gen
+        shell: bash
+        env:
+          BOARDS_FILTER: ${{ inputs.boards }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import glob, json, os, re, sys
+          man = json.load(open("tools/zwrt_zte/zwrt_boards_manifest.json", encoding="utf-8"))
+          registered = {b["slug"]: b for b in man["boards"]}
+          targets = []
+          for path in sorted(glob.glob("configs/zte_*_defconfig")):
+              m = re.match(r"configs/zte_(.+)_defconfig$", path)
+              if not m or m.group(1).endswith("_probe"):
+                  continue
+              slug = m.group(1)
+              defconfig = os.path.basename(path)
+              if slug in registered:
+                  b = registered[slug]
+                  targets.append({
+                      "slug": slug,
+                      "defconfig": defconfig,
+                      "model": b["model"],
+                      "soc": b["soc"],
+                      "installer": "true",
+                  })
+              else:
+                  head = open(path, encoding="utf-8", errors="replace").read(1024)
+                  mm = re.search(r"for (.+?) \((ZX27913\d)\)", head)
+                  targets.append({
+                      "slug": slug,
+                      "defconfig": defconfig,
+                      "model": mm.group(1) if mm else slug,
+                      "soc": mm.group(2) if mm else "unknown",
+                      "installer": "false",
+                  })
+          flt = set(os.environ.get("BOARDS_FILTER", "").split())
+          if flt:
+              targets = [t for t in targets if t["slug"] in flt]
+              if not targets:
+                  raise SystemExit("No target matched BOARDS_FILTER")
+          print("matrix=" + json.dumps(targets, separators=(",", ":")))
+          print("count=" + str(len(targets)))
+          print(f"Resolved {len(targets)} production targets (all *_probe excluded):", file=sys.stderr)
+          for t in targets:
+              tag = "uimg+installer" if t["installer"] == "true" else "uimg only (unregistered)"
+              print(f"  {t['slug']:<18} {t['defconfig']:<35} {t['soc']:<9} {tag}", file=sys.stderr)
+          PY
+
+  build:
+    name: ${{ matrix.slug }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install host build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential bison flex libssl-dev libgnutls28-dev uuid-dev swig \
+            python3-dev python3-pyelftools python3-setuptools device-tree-compiler \
+            bc cpio lz4 zstd file zip
+
+      - name: Cache OpenWrt aarch64 musl toolchain
+        id: tc-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TC_DIR }}
+          key: zwrt-openwrt-toolchain-${{ env.OPENWRT_RELEASE }}-v1
+
+      - name: Prepare OpenWrt aarch64 musl toolchain
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="/tmp/$(basename "${OPENWRT_TOOLCHAIN_URL}")"
+          curl -fsSL --retry 3 --connect-timeout 30 -o "$archive" "${OPENWRT_TOOLCHAIN_URL}"
+          mkdir -p "${TC_DIR}"
+          if [[ "$archive" == *.zst ]]; then
+            tar -I zstd -xf "$archive" -C "${TC_DIR}" --strip-components=1
+          else
+            tar -xf "$archive" -C "${TC_DIR}" --strip-components=1
+          fi
+          rm -f "$archive"
+
+      - name: Export toolchain environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          tc_bin="$(echo "${TC_DIR}"/staging_dir/toolchain-aarch64_*_musl/bin)"
+          if [[ ! -x "${tc_bin}/aarch64-openwrt-linux-musl-gcc" ]]; then
+            echo "::error::aarch64-openwrt-linux-musl-gcc not found under ${TC_DIR}"
+            exit 1
+          fi
+          echo "CROSS_COMPILE=${tc_bin}/aarch64-openwrt-linux-musl-" >> "$GITHUB_ENV"
+          echo "STAGING_DIR=${TC_DIR}/staging_dir" >> "$GITHUB_ENV"
+          echo "STRIP=${tc_bin}/aarch64-openwrt-linux-musl-strip" >> "$GITHUB_ENV"
+          echo "${tc_bin}" >> "$GITHUB_PATH"
+          "${tc_bin}/aarch64-openwrt-linux-musl-gcc" --version | head -1
+
+      - name: Build .uimg and single-file installer (${{ matrix.slug }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          t="${{ matrix.slug }}"
+          build_dir="out/build_${t}"
+          uimg="out/u-boot-zwrt-${t}.uimg"
+          installer="out/zwrt-uboot-install-${t}"
+
+          # 五.2 编译 U-Boot 并打包 256 KiB 内独立 .uimg
+          make O="${build_dir}" "${{ matrix.defconfig }}"
+          make O="${build_dir}" -j"$(nproc)" u-boot.bin
+          "${build_dir}/tools/mkimage" -A arm64 -O u-boot -T standalone -C none \
+            -a 0x81000000 -e 0x81000000 -n "ZWRT-2026.10-${t}" \
+            -d "${build_dir}/u-boot.bin" "${uimg}"
+
+          # 五.2 打包零依赖静态 ARM64 单可执行文件安装器
+          # 云端没有 sr1010-build 目录，显式用 --cc 指向上面的 OpenWrt musl 工具链
+          # 未在 manifest 注册的机型缺少 soc/compat 防错板信息，不生成安装器
+          if [[ "${{ matrix.installer }}" == "true" ]]; then
+            ./tools/zwrt_zte/build_installer.sh --cc "${CROSS_COMPILE}gcc" "${uimg}" "${installer}"
+          fi
+
+          sz="$(stat -c%s "${uimg}")"
+          if (( sz > 262144 )); then
+            echo "::error::${uimg} (${sz} B) exceeds the 256 KiB boot slot limit"
+            exit 1
+          fi
+
+          mkdir -p artifact
+          cp "${uimg}" artifact/
+          if [[ "${{ matrix.installer }}" == "true" ]]; then
+            cp "${installer}" artifact/
+            file "${installer}"
+            echo "[OK] ${{ matrix.slug }}: ${sz} B uImage + static ARM64 installer"
+          else
+            echo "[OK] ${{ matrix.slug }}: ${sz} B uImage (unregistered in manifest, installer skipped)"
+          fi
+          ls -lh artifact/
+
+      - name: Upload per-board artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-prod-${{ matrix.slug }}
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 30
+
+  package:
+    name: Verify and package all artifacts
+    needs: [prepare, build]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Download all board artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: zwrt-prod-*
+          path: dist
+          merge-multiple: true
+
+      - name: Report build status
+        shell: bash
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          EXPECTED_COUNT: ${{ needs.prepare.outputs.count }}
+        run: |
+          set -euo pipefail
+          got=$(find dist -maxdepth 1 -name 'u-boot-zwrt-*.uimg' | wc -l)
+          echo "Expected ${EXPECTED_COUNT} production targets, got ${got} .uimg files (build job: ${BUILD_RESULT})" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import glob, json, os
+          man = json.load(open("tools/zwrt_zte/zwrt_boards_manifest.json", encoding="utf-8"))
+          meta = {b["slug"]: (b["model"], b["soc"]) for b in man["boards"]}
+          print("\n| 机型 slug | 型号 | SoC | .uimg 大小 | 安装器 |")
+          print("| --- | --- | --- | --- | --- |")
+          for p in sorted(glob.glob("dist/u-boot-zwrt-*.uimg")):
+              slug = os.path.basename(p)[len("u-boot-zwrt-"):-len(".uimg")]
+              model, soc = meta.get(slug, ("未在 manifest 注册", "-"))
+              inst = "✅" if os.path.isfile(f"dist/zwrt-uboot-install-{slug}") else "—"
+              print(f"| {slug} | {model} | {soc} | {os.path.getsize(p)} B | {inst} |")
+          PY
+          ls -lh dist/
+
+      - name: Run host regression tests (README 五.3)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/zwrt_zte/test_zwrt_uboot_host.py dist/u-boot-zwrt-*.uimg
+
+      - name: Generate SHA256SUMS and combined zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum u-boot-zwrt-*.uimg zwrt-uboot-install-* > SHA256SUMS.txt
+          zip -q -r zwrt-uboot-all-prod.zip u-boot-zwrt-*.uimg zwrt-uboot-install-* SHA256SUMS.txt
+          wc -l SHA256SUMS.txt
+          ls -lh zwrt-uboot-all-prod.zip
+
+      - name: Upload combined artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-uboot-all-prod
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag' || inputs.publish_release == true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(find dist -maxdepth 1 -type f \( -name 'u-boot-zwrt-*.uimg' -o -name 'zwrt-uboot-install-*' -o -name 'SHA256SUMS.txt' -o -name 'zwrt-uboot-all-prod.zip' \) | sort)
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="build-${GITHUB_RUN_NUMBER}"
+          fi
+          echo "Publishing release ${tag} with ${#files[@]} assets"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" "${files[@]}" --clobber
+          else
+            gh release create "${tag}" "${files[@]}" \
+              --target "${GITHUB_SHA}" \
+              --title "ZWRT U-Boot 2026.10 · ${tag} (${GITHUB_SHA::7})" \
+              --notes "全部非探针机型云编译产物（run #${GITHUB_RUN_NUMBER}，提交 ${GITHUB_SHA::7}），不含只读探针版。包含各机型 .uimg、已注册机型的单文件安装器、SHA256SUMS.txt 及汇总包 zwrt-uboot-all-prod.zip。"
+          fi
