@@ -44,14 +44,14 @@ jobs:
           targets = []
           for p in sorted(glob.glob("configs/zte_*_defconfig")):
               m = re.match(r"configs/zte_(.+)_defconfig$", p)
-              if m:
+              # 仅编译正式版机型，跳过所有 *_probe 只读探针版（含 2 个通用探针）
+              if m and not m.group(1).endswith("_probe"):
                   targets.append(m.group(1))
           man = json.load(open("tools/zwrt_zte/zwrt_boards_manifest.json", encoding="utf-8"))
           installer_slugs = {b["slug"] for b in man.get("boards", [])}
           flt = [x for x in os.environ.get("BOARDS_FILTER", "").split() if x]
           if flt:
-              wanted = set(flt) | {f + "_probe" for f in flt}
-              targets = [t for t in targets if t in wanted]
+              targets = [t for t in targets if t in set(flt)]
           if not targets:
               raise SystemExit("No targets matched")
           matrix = [{"target": t, "installer": "true" if t in installer_slugs else "false"} for t in targets]
