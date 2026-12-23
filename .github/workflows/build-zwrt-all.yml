@@ -14,6 +14,8 @@ name: Build All ZWRT U-Boot (Production Only)
 # manifest 已注册的 29 款正式机型 + 未注册的 ruijie_t60g）；
 # 跳过所有 *_probe 只读探针版（含 29 个单板探针 + 2 个通用探针 + t60g 探针）。
 # 已注册机型产出 .uimg + 单文件安装器；未注册机型仅产出 .uimg（缺少 soc/compat 防错板信息）。
+# 编译验证通过后自动发布 GitHub Release（显示在仓库首页右侧 Releases）：
+# Release 附件同时提供单机型文件与全机型一键下载包 zwrt-uboot-all-boards.zip。
 
 on:
   workflow_dispatch:
@@ -24,11 +26,13 @@ on:
         default: ''
         type: string
       publish_release:
-        description: '是否将产物发布为 GitHub Release'
+        description: '是否发布到仓库 Releases（默认发布；含单机型文件与全机型打包 zip）'
         required: false
-        default: false
+        default: true
         type: boolean
   push:
+    branches:
+      - main
     tags:
       - 'v*'
 
@@ -240,6 +244,10 @@ jobs:
           set -euo pipefail
           got=$(find dist -maxdepth 1 -name 'u-boot-zwrt-*.uimg' | wc -l)
           echo "Expected ${EXPECTED_COUNT} production targets, got ${got} .uimg files (build job: ${BUILD_RESULT})" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "${BUILD_RESULT}" != "success" || "${got}" -ne "${EXPECTED_COUNT}" ]]; then
+            echo "::error::Incomplete build (${got}/${EXPECTED_COUNT}), refusing to package or publish"
+            exit 1
+          fi
           python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import glob, json, os
           man = json.load(open("tools/zwrt_zte/zwrt_boards_manifest.json", encoding="utf-8"))
@@ -260,43 +268,61 @@ jobs:
           set -euo pipefail
           python3 tools/zwrt_zte/test_zwrt_uboot_host.py dist/u-boot-zwrt-*.uimg
 
-      - name: Generate SHA256SUMS and combined zip
+      - name: Generate SHA256SUMS and all-board zip packages
         shell: bash
         run: |
           set -euo pipefail
           cd dist
           sha256sum u-boot-zwrt-*.uimg zwrt-uboot-install-* > SHA256SUMS.txt
-          zip -q -r zwrt-uboot-all-prod.zip u-boot-zwrt-*.uimg zwrt-uboot-install-* SHA256SUMS.txt
+          # 全机型一键下载包：所有 .uimg + 单文件安装器 + 校验和
+          zip -q -r zwrt-uboot-all-boards.zip u-boot-zwrt-*.uimg zwrt-uboot-install-* SHA256SUMS.txt
+          # 轻量包：仅全部机型的 .uimg 镜像
+          zip -q -r zwrt-uboot-all-uimg.zip u-boot-zwrt-*.uimg SHA256SUMS.txt
           wc -l SHA256SUMS.txt
-          ls -lh zwrt-uboot-all-prod.zip
+          ls -lh zwrt-uboot-all-boards.zip zwrt-uboot-all-uimg.zip
 
       - name: Upload combined artifact
         uses: actions/upload-artifact@v4
         with:
-          name: zwrt-uboot-all-prod
+          name: zwrt-uboot-all-boards
           path: dist/
           if-no-files-found: error
           retention-days: 30
 
       - name: Publish GitHub Release
-        if: github.ref_type == 'tag' || inputs.publish_release == true
+        if: needs.build.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.publish_release == true)
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_COUNT: ${{ needs.prepare.outputs.count }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          mapfile -t files < <(find dist -maxdepth 1 -type f \( -name 'u-boot-zwrt-*.uimg' -o -name 'zwrt-uboot-install-*' -o -name 'SHA256SUMS.txt' -o -name 'zwrt-uboot-all-prod.zip' \) | sort)
+          mapfile -t files < <(find dist -maxdepth 1 -type f \( -name 'u-boot-zwrt-*.uimg' -o -name 'zwrt-uboot-install-*' -o -name 'SHA256SUMS.txt' -o -name 'zwrt-uboot-all-*.zip' \) | sort)
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             tag="${GITHUB_REF_NAME}"
           else
             tag="build-${GITHUB_RUN_NUMBER}"
           fi
+          title="ZWRT U-Boot 2026.10 · ${tag} (${GITHUB_SHA::7})"
+          cat > release-notes.md <<EOF
+          全部 ${EXPECTED_COUNT} 款非探针机型云编译产物（run #${GITHUB_RUN_NUMBER}，提交 ${GITHUB_SHA::7}），不含只读探针版。
+
+          **一键下载（推荐）**
+          - \`zwrt-uboot-all-boards.zip\`：全部机型 .uimg + 单文件安装器 + SHA256SUMS.txt
+          - \`zwrt-uboot-all-uimg.zip\`：全部机型 .uimg 镜像 + SHA256SUMS.txt
+
+          **单独下载**：下方同时提供每个机型的 \`u-boot-zwrt-<slug>.uimg\` 与 \`zwrt-uboot-install-<slug>\`（未在 manifest 注册的机型仅提供 .uimg）。
+
+          详情与校验：${RUN_URL}
+          EOF
           echo "Publishing release ${tag} with ${#files[@]} assets"
           if gh release view "${tag}" >/dev/null 2>&1; then
             gh release upload "${tag}" "${files[@]}" --clobber
+            gh release edit "${tag}" --title "${title}" --notes-file release-notes.md
           else
             gh release create "${tag}" "${files[@]}" \
               --target "${GITHUB_SHA}" \
-              --title "ZWRT U-Boot 2026.10 · ${tag} (${GITHUB_SHA::7})" \
-              --notes "全部非探针机型云编译产物（run #${GITHUB_RUN_NUMBER}，提交 ${GITHUB_SHA::7}），不含只读探针版。包含各机型 .uimg、已注册机型的单文件安装器、SHA256SUMS.txt 及汇总包 zwrt-uboot-all-prod.zip。"
+              --title "${title}" \
+              --notes-file release-notes.md
           fi
