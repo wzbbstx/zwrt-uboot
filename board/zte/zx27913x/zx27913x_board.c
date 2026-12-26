@@ -692,6 +692,13 @@ static void zwrt_register_runtime_key(const char *nm, unsigned int gpio, bool ac
 {
 	u32 i;
 
+#if BOARD_RECOVERY_RESET_ONLY
+	/* Board profile explicitly limits recovery polling to reset/restore keys
+	 * (e.g. WPS GPIO floats/straps low at boot in both DTS and stock FDT).
+	 */
+	if (!zwrt_ci_match_any(nm, "reset\0restore\0"))
+		return;
+#endif
 	if (gpio >= 80U || (gpio == 0U && zwrt_gpio0_key_blocked()))
 		return;
 	if (zx_pinctrl_mux_gpio(gpio) != 0)

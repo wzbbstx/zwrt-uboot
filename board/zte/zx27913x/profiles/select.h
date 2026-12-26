@@ -54,6 +54,8 @@
 #include "sk_d841n.h"
 #elif defined(CONFIG_ZWRT_BOARD_SK_D847N)
 #include "sk_d847n.h"
+#elif defined(CONFIG_ZWRT_BOARD_SK_D849L)
+#include "sk_d849l.h"
 #elif defined(CONFIG_ZWRT_BOARD_G7615)
 #include "g7615.h"
 #elif defined(CONFIG_ZWRT_BOARD_G7615A)

@@ -1094,6 +1094,32 @@ static int stage_kernel_safe(const char *comp, const u8 *src, u32 src_len,
 	return 0;
 }
 
+/*
+ * Stock Linux FIT DTB on SPI-NAND boards often ships /soc/spifc@0x10d0f000
+ * ("zxic,zx-spifc") as status="disabled" and relies on the stock bootloader
+ * to flip it to "okay" before handoff so the stock kernel probes zx-spifc
+ * and parses dynamic partitions. OpenWrt kernels use "zte,zx279133-sfc" and
+ * are unaffected. Never enable on Denali parallel-NAND boards whose pads
+ * overlap spifc_pins.
+ */
+static void fdt_enable_stock_spifc(void *fdt)
+{
+	const struct zx_spinand_info *ni = zx_spifc_get_info();
+	int n = -1;
+
+	if (ni && ni->is_denali)
+		return;
+
+	while ((n = fdt_node_offset_by_compatible(fdt, n, "zxic,zx-spifc")) >= 0) {
+		const char *st = fdt_getprop(fdt, n, "status", NULL);
+
+		if (st && st[0] && strcmp(st, "okay")) {
+			printf("zwrtboot: enabling stock spifc node (status was '%s')\n", st);
+			(void)fdt_setprop_string(fdt, n, "status", "okay");
+		}
+	}
+}
+
 static void sync_fdt_partitions(void *fdt)
 {
 	struct zwpt_table tbl;
@@ -1728,6 +1754,7 @@ noinline int zwrt_boot_ram_image(const u8 *buf, u32 len, bool sync_dtb_parts)
 			fdt_setprop(fdt_dst, ch, "syzygy,cfg-region", cfg_reg, sizeof(cfg_reg));
 		}
 	}
+	fdt_enable_stock_spifc((void *)ZWRT_DTB_STAGE_ADDR);
 	if (sync_dtb_parts)
 		sync_fdt_partitions((void *)ZWRT_DTB_STAGE_ADDR);
 	else

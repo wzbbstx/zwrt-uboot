@@ -80,6 +80,9 @@ config ZWRT_BOARD_SK_D841N
 config ZWRT_BOARD_SK_D847N
 	bool "Skyworth SK-D847N (ZX279133, zx279133-skyworth-sk-d847n.dts)"
 
+config ZWRT_BOARD_SK_D849L
+	bool "Skyworth SK-D849L (ZX279133, zx279133-skyworth-sk-d849l.dts)"
+
 config ZWRT_BOARD_G7615
 	bool "ZTE ZXHN G7615 (ZX279132, zx279132-zte-g7615.dts)"
 

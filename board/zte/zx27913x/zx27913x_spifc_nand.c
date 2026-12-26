@@ -1750,6 +1750,8 @@ noinline int zx_nand_raw_ctx_init(struct zx_raw_flash_ctx *ctx, u32 part_off, u3
 		return -ENOSPC;
 
 	eff_end = (part_off == ZWRT_DEF_KERN_OFF && part_sz == ZWRT_DEF_KERN_SIZE &&
+		   ZWRT_BOOTMETA_OFF > ZWRT_DEF_KERN_OFF &&
+		   ZWRT_BOOTMETA_OFF < (ZWRT_DEF_KERN_OFF + ZWRT_DEF_KERN_SIZE) &&
 		   len <= (ZWRT_BOOTMETA_OFF - ZWRT_DEF_KERN_OFF) && g_parts_custom) ?
 		  ZWRT_BOOTMETA_OFF : (part_off + part_sz);
 

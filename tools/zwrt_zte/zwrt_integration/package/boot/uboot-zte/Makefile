@@ -423,6 +423,22 @@ define U-Boot/zte_sk_d847n_probe
   UBOOT_MKIMAGE_NAME:=ZWRT-2026.10-sk_d847n-probe
   BUILD_DEVICES:=skyworth_sk-d847n
 endef
+define U-Boot/zte_sk_d849l
+  NAME:=Skyworth SK-D849L (ZX279133)
+  UBOOT_CONFIG:=zte_sk_d849l
+  UBOOT_SHORT_SLUG:=sk_d849l
+  UBOOT_SOC:=zx279133
+  UBOOT_MKIMAGE_NAME:=ZWRT-2026.10-sk_d849l
+  BUILD_DEVICES:=skyworth_sk-d849l
+endef
+define U-Boot/zte_sk_d849l_probe
+  NAME:=Skyworth SK-D849L (ZX279133) [Per-Board PROBE-RO]
+  UBOOT_CONFIG:=zte_sk_d849l_probe
+  UBOOT_SHORT_SLUG:=sk_d849l-probe-ro
+  UBOOT_SOC:=zx279133
+  UBOOT_MKIMAGE_NAME:=ZWRT-2026.10-sk_d849l-probe
+  BUILD_DEVICES:=skyworth_sk-d849l
+endef
 define U-Boot/zte_g7615
   NAME:=ZTE ZXHN G7615 (ZX279132)
   UBOOT_CONFIG:=zte_g7615
@@ -571,6 +587,8 @@ UBOOT_TARGETS := \
 	zte_sk_d841n_probe \
 	zte_sk_d847n \
 	zte_sk_d847n_probe \
+	zte_sk_d849l \
+	zte_sk_d849l_probe \
 	zte_g7615 \
 	zte_g7615_probe \
 	zte_g7615a \
