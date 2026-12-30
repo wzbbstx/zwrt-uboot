@@ -72,19 +72,41 @@
  * slots @ 0x0e0000/0x120000, cfg @ 0x160000) vs 2m-128k (128 KiB stock Env @ 0x180000,
  * slots @ 0x100000/0x140000, cfg @ 0x1a0000), failing closed if stock Env CRC32 is unverified.
  */
-u32  zx_mtd1_slot_a_off(void);
-u32  zx_mtd1_slot_b_off(void);
-u32  zx_mtd1_cfg_pool_off(void);
-u32  zx_mtd1_cfg_pool_size(void);
-u32  zx_mtd1_stock_env_size(void);
-bool zx_mtd1_layout_verified(void);
-#define UBOOT_SLOT_A_OFF         zx_mtd1_slot_a_off()
-#define UBOOT_SLOT_B_OFF         zx_mtd1_slot_b_off()
+struct zx_mtd1_layout {
+	u32  slot_a;
+	u32  slot_b;
+	u32  cfg_off;
+	u32  cfg_size;
+	u32  env_size;
+	bool probed;
+	bool verified;
+	bool tail_slot;
+};
+const struct zx_mtd1_layout *zx_mtd1_layout(void);
+static inline bool zx_mtd1_layout_verified(void)  { return zx_mtd1_layout()->verified; }
+static inline bool zx_mtd1_tail_slot_active(void) { return zx_mtd1_layout()->tail_slot; }
+#define UBOOT_SLOT_A_OFF         (zx_mtd1_layout()->slot_a)
+#define UBOOT_SLOT_B_OFF         (zx_mtd1_layout()->slot_b)
 #define UBOOT_SLOT_SIZE          0x00040000U
 #define UBOOT_STOCK_ENV_OFF      0x00180000U
-#define UBOOT_STOCK_ENV_SIZE     zx_mtd1_stock_env_size()
-#define ZWRT_CFG_POOL_OFF        zx_mtd1_cfg_pool_off()
-#define ZWRT_CFG_POOL_SIZE       zx_mtd1_cfg_pool_size()
+#define UBOOT_STOCK_ENV_SIZE     (zx_mtd1_layout()->env_size)
+#define ZWRT_CFG_POOL_OFF        (zx_mtd1_layout()->cfg_off)
+#define ZWRT_CFG_POOL_SIZE       (zx_mtd1_layout()->cfg_size)
+#elif BOARD_MTD1_SIZE == 0x00100000U
+/*
+ * 1 MiB mtd0 bootloader (e.g. ZXSLC SR1010):
+ *   0x000000..0x040000 (256 KiB): Stage-1 SPL (RO)
+ *   0x040000..0x080000 (256 KiB): single-slot ZWRT U-Boot .uimg (disjoint from saveenv)
+ *   0x080000..0x100000 (512 KiB): stock Env erase range (offset=0x80000, length=0x80000)
+ * Stage-2 U-Boot (1.5 MiB) lives at the head of firmware-slot1/2 (0x600000 / 0x2f00000).
+ */
+#define UBOOT_SLOT_A_OFF         0x00040000U
+#define UBOOT_SLOT_B_OFF         0x00040000U
+#define UBOOT_SLOT_SIZE          0x00040000U
+#define UBOOT_STOCK_ENV_OFF      0x00080000U
+#define UBOOT_STOCK_ENV_SIZE     0x00080000U
+#define ZWRT_CFG_POOL_OFF        0x00000000U
+#define ZWRT_CFG_POOL_SIZE       0x00000000U
 #elif BOARD_NAND_PAGE_SIZE == 4096U
 /* 3 MiB u-boot partition on 4 KiB-page / 256 KiB-PEB SPI-NAND (e.g. G100):
  * PEB 7 (0x1c0000) Slot A, PEB 8 (0x200000) Slot B, PEB 10 (0x280000) 256K stock Env,
@@ -107,6 +129,11 @@ bool zx_mtd1_layout_verified(void);
 #define ZWRT_CFG_POOL_OFF        0x002a0000U
 #define ZWRT_CFG_POOL_SIZE       0x00060000U
 #endif
+#if BOARD_MTD1_SIZE == 0x00100000U
+static inline bool zx_mtd1_tail_slot_active(void) { return true; }
+#elif BOARD_MTD1_SIZE != 0x00200000U
+static inline bool zx_mtd1_tail_slot_active(void) { return false; }
+#endif
 #define UBOOT_SLOT_A_PAGE        (UBOOT_SLOT_A_OFF / SPINAND_PAGE_SIZE)
 #define UBOOT_SLOT_B_PAGE        (UBOOT_SLOT_B_OFF / SPINAND_PAGE_SIZE)
 #define UBOOT_SLOT_PAGES         (UBOOT_SLOT_SIZE / SPINAND_PAGE_SIZE)
@@ -121,15 +148,17 @@ bool zx_mtd1_layout_verified(void);
 /*
  * Zero-wear warm-reboot cookie:
  *   - ZX279132: 0x9fffff80 (inside secmon@9ef80000, SOBS v1.0 / Syzygy compatible)
- *   - ZX279133: 0x8f9fff80 (avoids 133 NPU bmu_reserved@9f100000..a0000000 and
- *     stays below 256M/512M/1G DDR top; dynamically protected via /reserved-memory no-map)
+ *   - ZX279133: 0x8fafff80 (page 0x8faff000..0x8fb00000: strictly above the 2 MiB
+ *     BTTL SEC ipsec_reserved@8f800000..8fa00000 ring, avoids NPU reserved pools
+ *     and stays below 256M/512M/1G DDR top; dynamically protected via /reserved-memory)
  */
 #if BOARD_IS_ZX279132
 #define ZWRT_WARM_COOKIE_ADDR      (BOARD_DRAM_TOP - 0x80UL)
 #else
-#define ZWRT_WARM_COOKIE_ADDR      0x8f9fff80UL
+#define ZWRT_WARM_COOKIE_ADDR      0x8fafff80UL
+#define ZWRT_WARM_COOKIE_NODE      "zwrt-warm-cookie@8faff000"
 #endif
-#define ZWRT_WARM_COOKIE_ALT_ADDR  0x8f9fff80UL
+#define ZWRT_WARM_COOKIE_ALT_ADDR  0x8fafff80UL
 #define ZWRT_WARM_COOKIE_MAGIC     0x53595a48U /* "SYZH" */
 #define ZWRT_WARM_COOKIE_INV       0xaca6a5b7U /* ~ZWRT_WARM_COOKIE_MAGIC */
 
@@ -273,7 +302,30 @@ u32  zx_spifc_bbt_guard_off(void);
 bool zx_spifc_range_is_writable(u32 flash_off, u32 len);
 bool zx_nand_page_is_fenced_writable(u32 page);
 void zx_spifc_set_bootmeta_unlock(bool en);
-#if !BOARD_IS_ZX279132
+/* Optional SR1010 external Stage-2 RO protection & AES-128-ECB FIT boot */
+#ifndef BOARD_SR1010_AES_FIT
+#define BOARD_SR1010_AES_FIT     0
+#endif
+#ifndef BOARD_USES_PON_SERDES
+#define BOARD_USES_PON_SERDES    0
+#endif
+#define ZX_PON_SERDES_BASE       0x16000000UL
+#ifndef BOARD_STAGE2_SKIP_BYTES
+#define BOARD_STAGE2_SKIP_BYTES  0U
+#endif
+#ifndef BOARD_STAGE2_SLOT1_OFF
+#define BOARD_STAGE2_SLOT1_OFF   0U
+#endif
+#ifndef BOARD_STAGE2_SLOT2_OFF
+#define BOARD_STAGE2_SLOT2_OFF   0U
+#endif
+#if BOARD_SR1010_AES_FIT
+void zx_spifc_set_stage2_unlock(bool en);
+#endif
+#define ZX_HAS_DENALI_DRIVER     (!BOARD_IS_ZX279132 && IS_ENABLED(CONFIG_ZTE_ZX27913X_DENALI_NAND))
+#define ZX_HAS_SPIFC_DRIVER      IS_ENABLED(CONFIG_ZTE_ZX27913X_SPIFC_NAND)
+
+#if ZX_HAS_DENALI_DRIVER
 int  zx_denali_init(struct zx_spinand_info *info, u32 boot_ctrl);
 void zx_denali_read_jedec4(u8 id_addr0[4], u8 id_dummy[4]);
 void zx_denali_quiesce_for_linux(void);
@@ -317,6 +369,7 @@ struct zx_raw_flash_ctx {
 	u32       written;
 	bool      tail_clean;
 	bool      clean_dirty_only;
+	u8        consec_bad;
 	u32       done_blks;
 	u32       total_blks;
 };
@@ -333,6 +386,7 @@ struct zx_ubi_wrap_ctx {
 	u32                 vol_lebs[4];
 	u32                 nvols;
 	u8                  phase;
+	u8                  consec_bad;
 	u32                 vtbl_idx;
 	u32                 vol_idx;
 	u32                 leb_idx;

@@ -970,47 +970,83 @@ static noinline int exec_cli_captured(const char *cmd, char *out_buf, size_t out
 	return rc;
 }
 
-/* --- Stock ZTE mtd1/boot Environment Inspector & CRC32 Signer (3M / 2M / 2M-512K) --- */
-static const char g_ub_chain_nul[] =
-#if BOARD_MTD1_SIZE == 0x00200000U && BOARD_STOCK_ENV_SIZE == 0x00080000U
-	"ub_ra=nand read 89200000 e0000 40000\0"
-	"ub_rb=nand read 89200000 120000 40000\0"
-#elif BOARD_MTD1_SIZE == 0x00200000U
-	"ub_ra=nand read 89200000 100000 40000\0"
-	"ub_rb=nand read 89200000 140000 40000\0"
-#elif BOARD_NAND_PAGE_SIZE == 4096U
-	"ub_ra=nand read 89200000 1c0000 40000\0"
-	"ub_rb=nand read 89200000 200000 40000\0"
-#else
-	"ub_ra=nand read 89200000 1c0000 40000\0"
-	"ub_rb=nand read 89200000 220000 40000\0"
-#endif
-	"ub_v=bootm start 89200000\0"
-	"ub_l=bootm loados\0"
-#if BOARD_MTD1_SIZE == 0x00200000U && BOARD_STOCK_ENV_SIZE == 0x00080000U
-	"ub_go=dcache flush; icache flush; bootm go wps\0"
-#else
-	"ub_go=dcache flush; icache flush; go 81000000 wps\0"
-#endif
-	"ub_a=run ub_ra ub_v ub_l ub_go\0"
-	"ub_b=run ub_rb ub_v ub_l ub_go\0"
-	"ub_boot=run ub_a; run ub_b\0"
-	"bootcmd=run ub_boot;run nandboot;zxboot\0";
+/* --- Stock ZTE mtd1/boot Environment Inspector & CRC32 Signer (3M / 2M / 2M-512K / 2M-TAIL) --- */
+#define UB_CHAIN_BUF_SZ 384
 
-static noinline bool check_ub_chain_in_text(const char *txt)
+static bool build_ub_chain_nul(char *buf)
 {
-	const char *kv;
+	u32 sa = UBOOT_SLOT_A_OFF, sb = UBOOT_SLOT_B_OFF;
+	bool tail = zx_mtd1_tail_slot_active() || (sa == sb);
+	bool no_go = tail || (BOARD_MTD1_SIZE == 0x00200000U && UBOOT_STOCK_ENV_SIZE == 0x00080000U);
+	int n, i;
 
-	for (kv = g_ub_chain_nul; *kv; kv += strlen(kv) + 1) {
-		const char *hit = strstr(txt, kv);
-		size_t l = strlen(kv);
-		if (!hit && !strncmp(kv, "ub_go=", 6)) {
-			const char *alt = "ub_go=dcache flush; icache flush; bootm go wps";
-			hit = strstr(txt, alt);
-			l = strlen(alt);
+	n = snprintf(buf, UB_CHAIN_BUF_SZ - 1U,
+		     "ub_ra=nand read 89200000 %x 40000\n"
+		     "ub_rb=nand read 89200000 %x 40000\n"
+		     "ub_v=bootm start 89200000\n"
+		     "ub_l=bootm loados\n"
+		     "ub_go=dcache flush; icache flush; bootm go wps%s\n"
+		     "ub_a=run ub_ra ub_v ub_l ub_go\n"
+		     "ub_b=run ub_rb ub_v ub_l ub_go\n"
+		     "ub_boot=run ub_a%s\n"
+		     "bootcmd=run ub_boot;run nandboot;zxboot\n",
+		     sa, sb,
+		     no_go ? "" : "; go 81000000 wps",
+		     tail ? "" : "; run ub_b");
+	if (n < 0 || n >= UB_CHAIN_BUF_SZ - 1)
+		n = 0;
+	for (i = 0; i < n; i++)
+		if (buf[i] == '\n')
+			buf[i] = '\0';
+	buf[n] = '\0';
+	return tail;
+}
+
+static noinline bool check_ub_chain_in_text(char *txt)
+{
+	char cbuf[UB_CHAIN_BUF_SZ];
+	bool tail = build_ub_chain_nul(cbuf);
+	const char *kv;
+	u32 idx = 0;
+
+	for (kv = cbuf; *kv; kv += strlen(kv) + 1U, idx++) {
+		const char *keq = strchr(kv, '=');
+		size_t kl = (size_t)(keq - kv);
+		char *p = txt, *val = NULL, *veol = NULL;
+		bool ok = false;
+
+		if (tail && (idx == 1 || idx == 6))
+			continue;
+		while (*p) {
+			char *eol = strchr(p, '\n');
+
+			if (!strncmp(p, kv, kl) && p[kl] == '=') {
+				val = p + kl + 1U;
+				veol = eol;
+			}
+			if (!eol)
+				break;
+			p = eol + 1;
 		}
-		if (!hit || (hit != txt && hit[-1] != '\n') ||
-		    (hit[l] != '\n' && hit[l] != '\0'))
+		if (!val)
+			return false;
+		if (veol)
+			*veol = '\0';
+		if (idx == 4)
+			ok = strstr(val, "bootm go wps") || strstr(val, "go 81000000 wps");
+		else if (idx == 5 || idx == 6)
+			ok = strstr(val, idx == 5 ? "run ub_ra " : "run ub_rb ") &&
+			     strstr(val, "ub_v") && strstr(val, "ub_l") && strstr(val, "ub_go");
+		else if (idx == 7)
+			ok = strstr(val, "run ub_a") || strstr(val, "run ub_am");
+		else if (idx == 8)
+			ok = !strncmp(val, "run ub_boot", 11) &&
+			     (!val[11] || val[11] == ';' || val[11] == ' ');
+		else
+			ok = !strcmp(val, keq + 1);
+		if (veol)
+			*veol = '\n';
+		if (!ok)
 			return false;
 	}
 	return true;
@@ -1078,6 +1114,43 @@ static void inspect_uploaded_image(const char *fname, const u8 *buf, u32 len)
 		g_up.root_len = len;
 		g_up.root_is_hsqs = true;
 		g_up.valid = true;
+#if BOARD_SR1010_AES_FIT
+	} else if (len > 0x214U + BOARD_STAGE2_SKIP_BYTES + 0x40U &&
+		   !memcmp(buf, "\x99\x99\x99\x99\x44\x44\x44\x44\x55\x55\x55\x55\xaa\xaa\xaa\xaa", 16)) {
+		u32 hdr_ofs = le32_to_cpup((const __le32 *)(buf + 0x10U));
+		u32 vh_pos = 0x14U + hdr_ofs;
+		u32 body_pos = 0x214U + hdr_ofs;
+		bool ok = false;
+		u32 fw_sz = 0, k_sz = 0, fs_sz = 0;
+
+		if (hdr_ofs <= 0x10000U && body_pos + BOARD_STAGE2_SKIP_BYTES + 0x40U <= len) {
+			const u8 *vh = buf + vh_pos;
+			const u8 *body = buf + body_pos;
+			u32 ub_crc = le32_to_cpup((const __le32 *)(vh + 0x98));
+			u32 h_crc  = le32_to_cpup((const __le32 *)(vh + 0xa4));
+			u32 h_crc2 = le32_to_cpup((const __le32 *)(vh + 0x1fc));
+			u32 s2_insn = le32_to_cpup((const __le32 *)body);
+
+			fw_sz = le32_to_cpup((const __le32 *)(vh + 0x30));
+			k_sz  = le32_to_cpup((const __le32 *)(vh + 0x34));
+			fs_sz = le32_to_cpup((const __le32 *)(vh + 0x40));
+			ok = !memcmp(vh + 0xf4, "\x33\x33\x33\x33\x66\x66\x66\x66\x99\x99\x99\x99\xcc\xcc\xcc\xcc", 16) &&
+			     crc32(0, vh, 0xa4) == h_crc && crc32(0, vh, 0x1fc) == h_crc2 &&
+			     fw_sz >= BOARD_STAGE2_SKIP_BYTES + 0x40U && fw_sz <= len - body_pos &&
+			     crc32(0, body, BOARD_STAGE2_SKIP_BYTES) == ub_crc &&
+			     (s2_insn >> 26) == 0x05U;
+		}
+		strcpy(g_up.format, ok ? "SR1010-MKFW" : "RAW");
+		if (ok) {
+			snprintf(g_up.desc, sizeof(g_up.desc), "SR1010 firmware pkg (k=%uK fs=%uK, S2 verified)",
+				 k_sz >> 10, fs_sz >> 10);
+			g_up.kern_off = body_pos;
+			g_up.kern_len = fw_sz;
+			g_up.valid = true;
+		} else {
+			snprintf(g_up.desc, sizeof(g_up.desc), "Invalid SR1010 pkg CRC/Stage-2 (%u KiB)", len >> 10);
+		}
+#endif
 	} else if (be32_to_cpup((const __be32 *)buf) == 0xd00dfeedU ||
 		   le32_to_cpup((const __le32 *)buf) == 0x99999999U) {
 		strcpy(g_up.format, "FIT");
@@ -1102,7 +1175,6 @@ static noinline __section(".text.early_hook") const char *jb(bool v)
 
 static noinline void finalize_upload_slot(struct tcp_slot *s)
 {
-	static char __maybe_unused jbuf[768];
 	u8 *buf = (u8 *)ZWRT_UPLOAD_BUF_ADDR;
 	u32 len = s->body_rcvd;
 
@@ -1485,21 +1557,61 @@ static noinline int flash_job_start_combo(bool reset_overlay)
 
 	return flash_job_prevalidate_and_start();
 }
-#endif
 
-int zwrt_httpd_flash_uploaded(bool reset_overlay)
+#if BOARD_SR1010_AES_FIT
+static noinline int sr1010_flash_mkfw_slot1(void)
 {
-#if IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)
-	(void)reset_overlay;
-	return -EROFS;
-#else
-	int ret = flash_job_start_combo(reset_overlay);
+	const u8 *buf = (const u8 *)ZWRT_UPLOAD_BUF_ADDR;
+	u32 hdr_ofs = le32_to_cpup((const __le32 *)(buf + 0x10U));
+	const u8 *vh_src = buf + 0x14U + hdr_ofs;
+	const u8 *body = buf + 0x214U + hdr_ofs;
+	u8 vh[0x200];
+	u32 fw_sz = le32_to_cpup((const __le32 *)(vh_src + 0x30));
+	u32 fs_sz = le32_to_cpup((const __le32 *)(vh_src + 0x40));
+	u32 slot_off = BOARD_STAGE2_SLOT1_OFF;
+	u32 slot_lim = fs_sz ? 0x02900000U : 0x01000000U;
+	u32 bs = SPINAND_BLK_SIZE, ps = SPINAND_PAGE_SIZE;
+	u32 cur_blk = slot_off / bs, end_blk = (slot_off + slot_lim) / bs;
+	u32 done = 0, p;
+	u8 pg[SPINAND_PAGE_SIZE] __attribute__((aligned(8)));
+	int ret = 0;
 
-	if (ret)
-		return ret;
-	return flash_job_run_sync();
-#endif
+	if (fw_sz + bs > slot_lim)
+		return -ENOSPC;
+	memcpy(vh, vh_src, sizeof(vh));
+	zx_spifc_set_stage2_unlock(true);
+	while (done < fw_sz) {
+		if (cur_blk >= end_blk) { ret = -ENOSPC; goto out; }
+		if (zx_spifc_block_is_bad(cur_blk)) { cur_blk++; continue; }
+		ret = zx_spifc_erase_block_raw(cur_blk);
+		if (ret) goto out;
+		for (p = 0; p < SPINAND_PAGES_PER_BLK && done < fw_sz; p++) {
+			u32 chunk = min_t(u32, ps, fw_sz - done);
+			memset(pg, 0xff, sizeof(pg));
+			memcpy(pg, body + done, chunk);
+			ret = zx_spifc_write_page_raw(cur_blk * SPINAND_PAGES_PER_BLK + p, pg);
+			if (ret) goto out;
+			done += chunk;
+		}
+		cur_blk++;
+		zx_wdt_pet_all();
+	}
+	/* Write 512-byte version header to the next good erase block right after body */
+	while (cur_blk < end_blk && zx_spifc_block_is_bad(cur_blk))
+		cur_blk++;
+	if (cur_blk >= end_blk) { ret = -ENOSPC; goto out; }
+	ret = zx_spifc_erase_block_raw(cur_blk);
+	if (!ret) {
+		memset(pg, 0xff, sizeof(pg));
+		memcpy(pg, vh, sizeof(vh));
+		ret = zx_spifc_write_page_raw(cur_blk * SPINAND_PAGES_PER_BLK, pg);
+	}
+out:
+	zx_spifc_set_stage2_unlock(false);
+	return ret;
 }
+#endif
+#endif
 
 static const struct zwrt_part_desc g_board_ro_parts[] = {
 	BOARD_RO_PART_ITEMS
@@ -1507,6 +1619,10 @@ static const struct zwrt_part_desc g_board_ro_parts[] = {
 
 static noinline bool resolve_named_or_locked_part(const char *target, u32 *off_out, u32 *sz_out, bool *writable_out)
 {
+	u32 sa = UBOOT_SLOT_A_OFF, sb = UBOOT_SLOT_B_OFF;
+#if ZWRT_USE_MTD1_CFG_POOL && BOARD_MTD1_SIZE != 0x00100000U
+	u32 co = ZWRT_CFG_POOL_OFF, cs = ZWRT_CFG_POOL_SIZE;
+#endif
 	const struct {
 		char name[16];
 		u32 off;
@@ -1517,10 +1633,12 @@ static noinline bool resolve_named_or_locked_part(const char *target, u32 *off_o
 		{ "factory-22m",     0x00000000U, BOARD_FENCE_START },
 		{ "full-flash",      0x00000000U, ZWRT_FLASH_TOTAL },
 		{ "full-256m",       0x00000000U, ZWRT_FLASH_TOTAL },
-		{ "uboot-slots",     UBOOT_SLOT_A_OFF, (UBOOT_SLOT_B_OFF + UBOOT_SLOT_SIZE) - UBOOT_SLOT_A_OFF },
+		{ "uboot-slots",     sa, (sb + UBOOT_SLOT_SIZE) - sa },
 #if ZWRT_USE_MTD1_CFG_POOL
-		{ "syzygy-cfg",      ZWRT_CFG_POOL_OFF, ZWRT_CFG_POOL_SIZE },
-		{ "uboot-zwrt-meta", ZWRT_CFG_POOL_OFF, ZWRT_CFG_POOL_SIZE },
+#if BOARD_MTD1_SIZE != 0x00100000U
+		{ "syzygy-cfg",      co, cs },
+		{ "uboot-zwrt-meta", co, cs },
+#endif
 #else
 		{ "uboot-zwrt-meta", ZWRT_BOOTMETA_OFF, ZWRT_BOOTMETA_SIZE },
 		{ "uboot-g76m-meta", ZWRT_BOOTMETA_OFF, ZWRT_BOOTMETA_SIZE },
@@ -1864,10 +1982,13 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 			 "\"force_httpd\":%u,\"last_err\":\"%s\","
 			 "\"slot_a\":{\"valid\":%s,\"kind\":\"%s\",\"desc\":\"kernel @ 0x%08x\",\"size\":%u}},"
 			 "\"flash\":{\"model\":\"%s\",\"id\":\"%02x:%02x:%02x\",\"size_mib\":%u,"
+			 "\"total_bytes\":%u,\"blk_size\":%u,\"page_size\":%u,"
 			 "\"planes\":%u,\"oob\":%u,\"timing\":\"0x%08x\","
+			 "\"env_off\":\"0x%06x\",\"env_size\":%u,\"slot_a\":\"0x%06x\",\"single_slot\":%s,"
+			 "\"sr1010\":%s,\"ro_hole\":{\"start\":\"0x%08x\",\"end\":\"0x%08x\"},"
 			 "\"guard\":\"FENCED [" BOARD_FENCE_START_STR "..0x%08x) | 0.." BOARD_FENCE_MIB_STR "MiB LOCKED\"},"
 			 "\"last_upload\":{\"name\":\"%s\",\"size\":%u,\"addr\":\"0x%08lx\","
-			 "\"sha256\":\"%s\",\"kind\":\"%s\",\"bundle_valid\":%s,\"desc\":\"%s\"}}\n",
+			 "\"sha256\":\"%s\",\"kind\":\"%s\",\"bundle_valid\":%s,\"desc\":\"%s\"},\"leases\":[",
 			 jb(IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)),
 			 jb(g_flash_job.active),
 			 zwpt_active_layout_name(), zwbm_get_reason(),
@@ -1888,16 +2009,36 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 			 bm.seq, bm.try_count, bm.force_httpd, bm.last_err,
 			 jb(k_valid), k_valid ? k_kind : "EMPTY", k_off, fit_sz,
 			 fi->model ?: "SPI-NAND", fi->id[0], fi->id[1], fi->id[2],
-			 fi->size_mib, fi->planes, fi->oob_size, fi->spifc_timing,
+			 fi->size_mib, zx_spifc_flash_total(), SPINAND_BLK_SIZE, SPINAND_PAGE_SIZE,
+			 fi->planes, fi->oob_size, fi->spifc_timing,
+			 UBOOT_STOCK_ENV_OFF, UBOOT_STOCK_ENV_SIZE, UBOOT_SLOT_A_OFF,
+			 jb(UBOOT_SLOT_A_OFF == UBOOT_SLOT_B_OFF),
+			 jb(BOARD_SR1010_AES_FIT != 0),
+			 (u32)BOARD_RO_HOLE_START, (u32)BOARD_RO_HOLE_END,
 			 zx_spifc_fence_end(),
 			 g_up.name, g_up.size, ZWRT_UPLOAD_BUF_ADDR,
 			 g_up.sha256_hex, g_up.format, jb(g_up.valid), g_up.desc);
+		{
+			size_t pos = strlen(out);
+			int li, lcnt = 0;
+			for (li = 0; li < 8 && pos + 80 < sizeof(out); li++) {
+				if (!g_leases[li].used)
+					continue;
+				pos += snprintf(out + pos, sizeof(out) - pos,
+						"%s{\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"ip\":\"%u.%u.%u.%u\"}",
+						lcnt++ ? "," : "",
+						g_leases[li].mac[0], g_leases[li].mac[1], g_leases[li].mac[2],
+						g_leases[li].mac[3], g_leases[li].mac[4], g_leases[li].mac[5],
+						ipb[0], ipb[1], ipb[2], g_leases[li].host_octet);
+			}
+			snprintf(out + pos, sizeof(out) - pos, "]}\n");
+		}
 		http_queue_json(s, "200 OK", out);
 		return;
 	}
 
-	/* Centralized mutex: while async NAND flash job runs, block all other routes except pure-RAM /oplog */
-	if (g_flash_job.active && !route_is(is_get, path, "/oplog")) {
+	/* Centralized mutex: while async NAND flash job runs, block all other routes except pure-RAM /logs/poll */
+	if (g_flash_job.active && !route_is(is_get, path, "/logs/poll")) {
 		http_queue_json(s, "409 Conflict",
 				"{\"ok\":false,\"error\":\"flash_busy\",\"busy\":true}\n");
 		return;
@@ -2085,24 +2226,25 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 	if (route_is(is_get, path, "/env/stock")) {
 		u8 *scratch = (u8 *)ZWRT_DUMP_SCRATCH_ADDR;
 		static char stxt[12288];
+		u32 env_sz = UBOOT_STOCK_ENV_SIZE;
 		u32 stored_crc, calc_crc, pos_t = 0, cnt = 0, off = 4;
 		bool crc_ok, chain_ok;
 		int pos;
 
-		if (zx_nand_read_skip_bad(UBOOT_STOCK_ENV_OFF, UBOOT_STOCK_ENV_SIZE, scratch, UBOOT_STOCK_ENV_SIZE)) {
+		if (zx_nand_read_skip_bad(UBOOT_STOCK_ENV_OFF, env_sz, scratch, env_sz)) {
 			http_json_err(s, 500, "stock env read err");
 			return;
 		}
 		stored_crc = le32_to_cpup((const __le32 *)scratch);
-		calc_crc   = crc32(0, scratch + 4, UBOOT_STOCK_ENV_SIZE - 4U);
+		calc_crc   = crc32(0, scratch + 4, env_sz - 4U);
 		crc_ok     = (stored_crc == calc_crc);
 
 		stxt[0] = '\0';
-		while (off < UBOOT_STOCK_ENV_SIZE && scratch[off] != 0x00U && scratch[off] != 0xffU) {
+		while (off < env_sz && scratch[off] != 0x00U && scratch[off] != 0xffU) {
 			u32 slen = 0;
-			while (off + slen < UBOOT_STOCK_ENV_SIZE && scratch[off + slen] != 0x00U)
+			while (off + slen < env_sz && scratch[off + slen] != 0x00U)
 				slen++;
-			if (!slen || off + slen >= UBOOT_STOCK_ENV_SIZE)
+			if (!slen || off + slen >= env_sz)
 				break;
 			if (memchr(scratch + off, '=', slen) && pos_t + slen + 2 < sizeof(stxt)) {
 				memcpy(stxt + pos_t, scratch + off, slen);
@@ -2125,9 +2267,11 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 	if (route_is(is_post, path, "/env/export-stock")) {
 		static char in_txt[TCP_POST_BODY_MAX + 1];
 		static char norm_txt[8192];
+		char cbuf[UB_CHAIN_BUF_SZ];
 		char heal_s[8] = "";
-		bool heal = true;
+		bool heal = true, healed_all = false;
 		u8 *scratch = (u8 *)ZWRT_DUMP_SCRATCH_ADDR;
+		u32 env_sz = UBOOT_STOCK_ENV_SIZE;
 		u32 bpos = 4, npos = 0, cnt = 0;
 		const char *p;
 		__le32 crc_le;
@@ -2135,8 +2279,10 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 
 		req_param("text", in_txt, sizeof(in_txt));
 		if (req_param("heal_chain", heal_s, sizeof(heal_s))) heal = req_flag1("heal_chain");
+		if (heal)
+			build_ub_chain_nul(cbuf);
 
-		memset(scratch, 0, UBOOT_STOCK_ENV_SIZE);
+		memset(scratch, 0, env_sz);
 		norm_txt[0] = '\0';
 		p = in_txt;
 		while (*p) {
@@ -2152,7 +2298,7 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 				bool skip_for_heal = false;
 				if (heal) {
 					const char *kv;
-					for (kv = g_ub_chain_nul; *kv; kv += strlen(kv) + 1) {
+					for (kv = cbuf; *kv; kv += strlen(kv) + 1U) {
 						const char *keq = strchr(kv, '=');
 						if (keq && (size_t)(keq - kv) == klen && !strncmp(p, kv, klen)) {
 							skip_for_heal = true;
@@ -2161,7 +2307,7 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 					}
 				}
 				if (!skip_for_heal) {
-					if (bpos + llen + 2U >= UBOOT_STOCK_ENV_SIZE) {
+					if (bpos + llen + 2U >= env_sz) {
 						http_json_err(s, 400, "env exceeds partition");
 						return;
 					}
@@ -2183,30 +2329,38 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 		}
 		if (heal) {
 			const char *kv;
-			for (kv = g_ub_chain_nul; *kv; kv += strlen(kv) + 1) {
+			healed_all = true;
+			for (kv = cbuf; *kv; kv += strlen(kv) + 1U) {
 				size_t el = strlen(kv);
-				if (bpos + (u32)el + 2U >= UBOOT_STOCK_ENV_SIZE)
+				if (bpos + (u32)el + 2U >= env_sz) {
+					healed_all = false;
 					break;
+				}
 				memcpy(scratch + bpos, kv, el + 1U);
 				bpos += (u32)el + 1U;
-				npos += snprintf(norm_txt + npos, sizeof(norm_txt) - npos, "%s\n", kv);
+				if (npos + el + 2U < sizeof(norm_txt)) {
+					memcpy(norm_txt + npos, kv, el);
+					npos += (u32)el;
+					norm_txt[npos++] = '\n';
+					norm_txt[npos] = '\0';
+				}
 				cnt++;
 			}
 		}
 		scratch[bpos] = '\0';
-		g_staged_env_crc = crc32(0, scratch + 4, UBOOT_STOCK_ENV_SIZE - 4U);
+		g_staged_env_crc = crc32(0, scratch + 4, env_sz - 4U);
 		crc_le = cpu_to_le32(g_staged_env_crc);
 		memcpy(scratch, &crc_le, 4);
-		zwrt_sha256_to_hex(scratch, UBOOT_STOCK_ENV_SIZE, g_staged_env_sha);
+		zwrt_sha256_to_hex(scratch, env_sz, g_staged_env_sha);
 		g_staged_env_valid = true;
 		oplog_add("ENV", "built %uKiB stock env.bin (crc=0x%08x, vars=%u)",
-			  UBOOT_STOCK_ENV_SIZE / 1024U, g_staged_env_crc, cnt);
+			  env_sz / 1024U, g_staged_env_crc, cnt);
 
 		pos = snprintf(out, sizeof(out),
 			       "{\"ok\":true,\"size\":%u,\"crc32\":\"0x%08x\",\"sha256\":\"%s\","
 			       "\"vars\":%u,\"chain_ok\":%s,\"text\":\"",
-			       UBOOT_STOCK_ENV_SIZE, g_staged_env_crc, g_staged_env_sha,
-			       cnt, jb(check_ub_chain_in_text(norm_txt)));
+			       env_sz, g_staged_env_crc, g_staged_env_sha,
+			       cnt, jb(healed_all || check_ub_chain_in_text(norm_txt)));
 		http_send_escaped_tail(s, out, pos, sizeof(out), norm_txt);
 		return;
 	}
@@ -2279,12 +2433,14 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 				"%s{\"name\":\"%s\",\"off\":\"0x%08x\",\"size\":%u,\"policy\":\"WRITABLE\"}",
 				emitted++ ? "," : "", pt.parts[i].name, pt.parts[i].offset, pt.parts[i].size);
 		}
+#if !ZWRT_USE_MTD1_CFG_POOL || BOARD_MTD1_SIZE != 0x00100000U
 		pos += snprintf(out + pos, sizeof(out) - pos,
 			",{\"name\":\"uboot-g76m-meta\",\"off\":\"0x%08x\",\"size\":%u,\"policy\":\"FENCED-META\"}",
 #if ZWRT_USE_MTD1_CFG_POOL
 			ZWRT_CFG_POOL_OFF, ZWRT_CFG_POOL_SIZE);
 #else
 			ZWRT_BOOTMETA_OFF, ZWRT_BOOTMETA_SIZE);
+#endif
 #endif
 		if (fi->has_tail_bbt && !has_dts_bbt_part) {
 			pos += snprintf(out + pos, sizeof(out) - pos,
@@ -2691,18 +2847,21 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 		u8 *scratch = (u8 *)ZWRT_DUMP_SCRATCH_ADDR;
 		char sha_boot[65], sha_slot[65];
 		ulong t0 = get_timer(0), ms1;
+		u32 boot_len = UBOOT_STOCK_ENV_OFF;
+		u32 sa = UBOOT_SLOT_A_OFF;
+		u32 slot_len = (boot_len > sa) ? (boot_len - sa) : UBOOT_SLOT_SIZE;
 
-		if (zx_nand_read_skip_bad(0, 0x00280000U, scratch, 0x00280000U)) {
+		if (zx_nand_read_skip_bad(0, boot_len, scratch, boot_len)) {
 			http_json_err(s, 500, "boot read err");
 			return;
 		}
-		zwrt_sha256_to_hex(scratch, 0x00280000U, sha_boot);
+		zwrt_sha256_to_hex(scratch, boot_len, sha_boot);
 		ms1 = get_timer(t0);
-		zwrt_sha256_to_hex(scratch + UBOOT_SLOT_A_OFF, 0x000c0000U, sha_slot);
+		zwrt_sha256_to_hex(scratch + sa, slot_len, sha_slot);
 		http_json_okf(s, "{\"ok\":true,\"mode\":\"fenced-" BOARD_SLUG "\","
-			      "\"boot_2_5m\":{\"off\":\"0x00000000\",\"size\":2621440,\"ms\":%lu,\"sha256\":\"%s\"},"
-			      "\"uboot_slots_768k\":{\"off\":\"0x001c0000\",\"size\":786432,\"sha256\":\"%s\"}}\n",
-			      ms1, sha_boot, sha_slot);
+			      "\"boot_2_5m\":{\"off\":\"0x00000000\",\"size\":%u,\"ms\":%lu,\"sha256\":\"%s\"},"
+			      "\"uboot_slots_768k\":{\"off\":\"0x%08x\",\"size\":%u,\"sha256\":\"%s\"}}\n",
+			      boot_len, ms1, sha_boot, sa, slot_len, sha_slot);
 		return;
 	}
 
@@ -2807,6 +2966,21 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 			http_json_err(s, 400, "UBOOT_UIMAGE_MISFLASH: use /uboot-update");
 			return;
 		}
+#if BOARD_SR1010_AES_FIT
+		if (!strcmp(g_up.format, "SR1010-MKFW")) {
+			ulong t0 = get_timer(0);
+			ret = sr1010_flash_mkfw_slot1();
+			if (ret) {
+				http_json_fail(s, 500, ret, "sr1010_mkfw_flash_failed");
+				return;
+			}
+			oplog_add("FLASH", "SR1010-MKFW slot1 (%u B, %lu ms)", g_up.kern_len, get_timer(t0));
+			http_json_okf(s, "{\"ok\":true,\"mode\":\"SR1010-MKFW\",\"desc\":\"%s\",\"reset_data\":false,"
+				      "\"kernel_written\":%u,\"rootfs_written\":0,\"total_ms\":%lu,\"sha256\":\"%s\"}\n",
+				      g_up.desc, g_up.kern_len, get_timer(t0), g_up.sha256_hex);
+			return;
+		}
+#endif
 		rst = req_flag1("reset_data");
 		is_async = req_flag1("async");
 		ret = flash_job_start_combo(rst);
@@ -2855,7 +3029,7 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 					http_json_err(s, 400, "UBOOT_UIMAGE_MISFLASH: use /uboot-update");
 					return;
 				}
-				if (!strcmp(g_up.format, "SYSUPGRADE-TAR")) {
+				if (!strcmp(g_up.format, "SYSUPGRADE-TAR") || !strcmp(g_up.format, "SR1010-MKFW")) {
 					http_json_err(s, 400, "use /flash-combo");
 					return;
 				}
@@ -3008,8 +3182,10 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 			zwpt_get_table(&pt, NULL);
 			if (!ret)
 				oplog_add("ZWPT", "applied preset '%s' (seq=%u)", pre, pt.seq);
-			http_json_statusf(s, ret ? "400 Bad Request" : "200 OK", "{\"ok\":%s,\"preset\":\"%s\",\"saved\":%s,\"ret\":%d,\"seq\":%u}\n",
-					  jb(!ret), pre, jb(!ret), ret, pt.seq);
+			http_json_statusf(s, ret == -EROFS ? "403 Forbidden" : (ret ? "400 Bad Request" : "200 OK"),
+					  "{\"ok\":%s,\"preset\":\"%s\",\"saved\":%s,\"ret\":%d,\"seq\":%u,\"error\":\"%s\"}\n",
+					  jb(!ret), pre, jb(!ret), ret, pt.seq,
+					  ret == -EROFS ? "FENCE_BLOCKED" : (ret ? "invalid_preset" : ""));
 			return;
 		}
 		if (req_param("spec", spec, sizeof(spec)) && spec[0]) {
@@ -3044,18 +3220,15 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 		return;
 	}
 
-	/* 21. POST /boot-ctrl & POST /phy-reset */
-	if (is_post && (!strcmp(path, "/boot-ctrl") || !strcmp(path, "/phy-reset"))) {
+	/* 21. POST /boot-ctrl */
+	if (route_is(is_post, path, "/boot-ctrl")) {
 		char act[24] = "";
 #if !IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)
 		struct zwbm_record bm;
 		int ret;
 #endif
 
-		if (!strcmp(path, "/phy-reset"))
-			strlcpy(act, "phy-reset", sizeof(act));
-		else
-			req_param("action", act, sizeof(act));
+		req_param("action", act, sizeof(act));
 		if (!strcmp(act, "phy-reset")) {
 			g_defer_phy_reset = true;
 			g_defer_phy_reset_ms = get_timer(0) + 200;
@@ -3171,7 +3344,7 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 				return;
 			}
 			dsize = be32_to_cpu(hdr32[3]);
-			if (64U + dsize > g_up.size ||
+			if (g_up.size < 64U || dsize > g_up.size - 64U ||
 			    !zwrt_find_ip_record_offset(img, 64U, 64U + dsize, &hit_off)) {
 				http_json_err(s, 400, "no ZWRTIP0");
 				return;
