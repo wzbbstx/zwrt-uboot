@@ -320,9 +320,12 @@ def run_tests(uimg_paths: list):
             assert r_ovf.returncode != 0, "installer failed to reject u32-overflow uImage dsize in tail slot"
             print("  [PASS] C installer HX5-9saLite tail-slot E2E tests (check/flash/uninstall/rollback/guard)")
 
+    # 5d/5e. C installer PROBE-RO and SR1010 E2E tests (standalone, not nested under 5c)
+    if os.path.isfile(builder):
+        with tempfile.TemporaryDirectory(prefix="zwrt_inst_extra_") as td:
             # 5d. C installer PROBE-RO notice & action-gating E2E
             f_probe_uimg = os.path.join(td, "g7615-zx279132-probe-ro.uimg")
-            open(f_probe_uimg, "wb").write(dummy)
+            open(f_probe_uimg, "wb").write(uimg)
             inst_probe = os.path.join(td, "inst-g7615-probe")
             subprocess.run([builder, "--host", "--board", "g7615_probe", "--soc", "zx279132",
                             f_probe_uimg, inst_probe], check=True, stdout=subprocess.DEVNULL)
@@ -344,9 +347,11 @@ def run_tests(uimg_paths: list):
             print("  [PASS] C installer PROBE-RO banner & action-gating E2E tests")
 
             # 5e. C installer SR1010 1 MiB mtd0 (1m-sr1010) E2E tests
+            f_sr_uimg = next((p for p in uimg_paths if os.path.basename(p) == "u-boot-zwrt-sr1010.uimg"), None) or uimg_paths[0]
+            sr_uimg_bytes = open(f_sr_uimg, "rb").read()
             inst_sr = os.path.join(td, "inst-sr1010")
             subprocess.run([builder, "--host", "--board", "sr1010", "--soc", "zx279133",
-                            "--compat", "zte,sr1010", f_uimg, inst_sr],
+                            "--compat", "zte,sr1010", f_sr_uimg, inst_sr],
                            check=True, stdout=subprocess.DEVNULL)
             stock1_sr = bytearray(b"\xff" * 0x100000)
             stock1_sr[0x00:0x04] = bytes.fromhex("fe0100ea")
@@ -369,7 +374,7 @@ def run_tests(uimg_paths: list):
                            check=True, stdout=subprocess.DEVNULL)
             sr_d1 = open(f_sr_out1, "rb").read()
             assert sr_d1[:0x40000] == bytes(stock1_sr[:0x40000])
-            assert sr_d1[0x40000:0x40000 + len(dummy)] == dummy
+            assert sr_d1[0x40000:0x40000 + len(sr_uimg_bytes)] == sr_uimg_bytes
             assert all(b == 0xff for b in sr_d1[0xa0000:])
             sr_kvs = dict(item.decode().split("=", 1) for item in sr_d1[0x80004:0xa0000].split(b"\x00") if item and b"=" in item)
             assert sr_kvs["bootcmd"] == sr_bc + " run ub_boot; setenv bootargs ${bootargs} ;"
