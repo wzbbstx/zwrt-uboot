@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0+
 """Host regression tests for ZWRT ZX27913x U-Boot 2026.10 (3 MiB & 2 MiB profiles)."""
 
+import json
 import os
 import struct
 import sys
@@ -522,17 +523,24 @@ def run_tests(uimg_paths: list):
             spifc_off.append(df)
         if "# CONFIG_ZTE_ZX27913X_DENALI_NAND is not set" in txt:
             denali_off.append(df)
-    assert spifc_off == ["zte_dcmg150_defconfig", "zte_fxm6000_defconfig"], (
-        f"Unexpected SPIFC_NAND=n defconfigs: {spifc_off}"
+    # DTS-driven NAND gating: derive expected sets from manifest has_spifc/has_denali
+    # (pure SPI-NAND production boards disable DENALI_NAND for 256 KiB headroom;
+    # sr1010 also gates DENALI off; Denali-only/dual-NAND/ruijie_t60g & all PROBE-RO keep it on)
+    man_nand = json.load(open(os.path.join(repo_root, "tools/zwrt_zte/zwrt_boards_manifest.json"), encoding="utf-8"))
+    expected_spifc_off = {b["prod_defconfig"] for b in man_nand["boards"] if not b.get("has_spifc")}
+    expected_denali_off = {b["prod_defconfig"] for b in man_nand["boards"] if not b.get("has_denali")}
+    expected_denali_off.add("zte_sr1010_defconfig")
+    assert set(spifc_off) == expected_spifc_off, (
+        f"Unexpected SPIFC_NAND=n defconfigs: {sorted(set(spifc_off) ^ expected_spifc_off)}"
     )
-    assert denali_off == ["zte_sr1010_defconfig"], (
-        f"Unexpected DENALI_NAND=n defconfigs: {denali_off}"
+    assert set(denali_off) == expected_denali_off, (
+        f"Unexpected DENALI_NAND=n defconfigs: {sorted(set(denali_off) ^ expected_denali_off)}"
     )
     kcfg_txt = open(os.path.join(repo_root, "board/zte/zx27913x/Kconfig"), encoding="utf-8").read()
     gen_txt = open(os.path.join(repo_root, "tools/zwrt_zte/zwrt_dts_to_uboot.py"), encoding="utf-8").read()
     spifc_rule = "default y if (!ZWRT_BOARD_FXM6000 && !ZWRT_BOARD_DCMG150) || ZWRT_PROBE_EDITION"
     assert spifc_rule in kcfg_txt and spifc_rule in gen_txt, "Kconfig/generator SPIFC default mismatch"
-    print(f"  [PASS] NAND Kconfig gating matrix ({len(defconfigs)} defconfigs: SPIFC=n only fxm6000/dcmg150 prod, DENALI=n only sr1010)")
+    print(f"  [PASS] NAND Kconfig gating matrix ({len(defconfigs)} defconfigs: SPIFC=n {len(spifc_off)}, DENALI=n {len(denali_off)}, DTS/manifest-driven)")
 
     # 8. MDIO0 pinmux isolation guard for internal-GEPHY-only ZX279133 boards (BUS=0xff)
     board_c = open(os.path.join(repo_root, "board/zte/zx27913x/zx27913x_board.c"), encoding="utf-8").read()
