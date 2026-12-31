@@ -320,7 +320,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             tag="${GITHUB_REF_NAME}"
           else
-            tag="build-${GITHUB_RUN_NUMBER}"
+            tag="build-$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)-r${GITHUB_RUN_ID}"
           fi
           title="ZWRT U-Boot 2026.10 · ${tag} (${GITHUB_SHA::7})"
           cat > release-notes.md <<EOF
